@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         URP 教学评估辅助填写
 // @namespace    local.urp-eval-assist
-// @version      1.2.3
+// @version      1.2.7
 // @description  在本人已登录的 URP 评教页面按配置规则自动填写问卷，支持页面强制倒计时等待、自动提交与进入下一门评教；不处理验证码，不修改权限。
 // @author       local
 // @match        https://jws.qgxy.cn/*
@@ -53,10 +53,14 @@
     // 本校页面里隐藏的“调课后的周次”弹窗 name=zcms，不是评教题，必须忽略
     ignoreGroupKeys: ['name:zcms'],
 
-    // 主观题（textarea）默认文本；可按题目用 rules 覆盖
+    // 主观题（textarea）：首次由使用者自己写 → 首次提交成功后固定保存 → 后续课程自动沿用
+    // 把 manual 改成 false 会改用下面的模板文本自动填写（不保存手填值）
     subjective: {
+      manual: true,       // true = 尚未保存固定值时，留空由使用者首次填写
+      persist: true,      // true = 首次提交成功后把主观评价永久保存（localStorage），后续自动填入
+      storageKey: '__urpEvalAssistSubjectiveV1', // 固定值的本地存储键（清除它可重新手填）
       text: '老师备课认真，讲授条理清晰，重点难点突出，课堂互动充分，作业与反馈及时，对课程学习帮助较大。',
-      minLength: 15,      // 少于该字数时自动用 padText 补足
+      minLength: 2,       // 主观题最少字数（手填校验；manual:false 时作为模板补足阈值）
       padText: '整体教学效果良好，建议适当增加案例与课堂练习。',
       onlyTextarea: true, // 只填 textarea；改为 false 会尝试普通文本输入框（请先用“诊断”确认不会误填搜索框）
     },
@@ -575,14 +579,16 @@
     const s = document.createElement('style');
     s.id = 'urp-eval-assist-style';
     s.textContent = '.urp-eval-picked{outline:2px solid #16a34a !important;outline-offset:2px !important;border-radius:4px;}'
-      + '.urp-eval-miss{outline:2px solid #dc2626 !important;outline-offset:2px !important;border-radius:4px;}';
+      + '.urp-eval-miss{outline:2px solid #dc2626 !important;outline-offset:2px !important;border-radius:4px;}'
+      + '.urp-eval-manual{outline:2px solid #f59e0b !important;outline-offset:2px !important;border-radius:4px;background:#fffbeb !important;}';
     (document.head || document.documentElement).appendChild(s);
   }
 
   function clearHighlights() {
-    document.querySelectorAll('.urp-eval-picked, .urp-eval-miss').forEach((el) => {
+    document.querySelectorAll('.urp-eval-picked, .urp-eval-miss, .urp-eval-manual').forEach((el) => {
       el.classList.remove('urp-eval-picked');
       el.classList.remove('urp-eval-miss');
+      el.classList.remove('urp-eval-manual');
     });
   }
 
@@ -652,6 +658,7 @@
             <button data-act="check">提交前检查</button>
             <button data-act="draft">保存草稿</button>
             <button data-act="diag">诊断</button>
+            <button data-act="resetSubjective" title="清除已固定的主观评价，下一次重新手写">重置主观评价</button>
             <button class="danger" data-act="stop" id="stopBtn" style="display:none">停止自动</button>
           </div>
           <div class="hint" id="hint">只填写，不自动提交。填完请核对，再自行点击页面上的提交按钮。</div>
@@ -670,18 +677,27 @@
     shadow.querySelectorAll('button[data-act]').forEach((btn) => {
       btn.addEventListener('click', () => { onAction(btn.dataset.act); });
     });
-    const autoOn = !!(CONFIG.autoSubmit.enabled || CONFIG.autoNext.enabled);
-    if (autoOn) {
-      const sb = shadow.getElementById('stopBtn');
-      if (sb) sb.style.display = '';
-      const hint = shadow.getElementById('hint');
-      if (hint) {
-        hint.textContent = CONFIG.autoSubmit.enabled
-          ? '自动模式：填完 → 检查通过 → 等页面可提交倒计时结束 → 提交 → 进入下一门；任意时刻点“停止自动”可暂停。'
-          : '自动进入下一门已开启（不自动提交）：填完后请人工核对并提交；点“停止自动”可暂停。';
-      }
-    }
+    refreshPanelHint();
     return ui;
+  }
+
+  // 刷新面板提示（自动模式说明 + 主观评价状态），重置主观评价后会重新调用
+  function refreshPanelHint() {
+    if (!ui) return;
+    const autoOn = !!(CONFIG.autoSubmit.enabled || CONFIG.autoNext.enabled);
+    if (!autoOn) return;
+    const sb = ui.root.getElementById('stopBtn');
+    if (sb) sb.style.display = '';
+    const hint = ui.root.getElementById('hint');
+    if (hint) {
+      const subTip = !CONFIG.subjective.manual ? ''
+        : (loadFixedSubjective()
+          ? ' 主观评价已固定保存，后续课程会自动填入，无需再写。'
+          : ' 主观评价首次请自己写，首次提交后会固定保存，后续课程自动沿用。');
+      hint.textContent = (CONFIG.autoSubmit.enabled
+        ? '自动模式：填完 → 检查通过 → 等页面可提交倒计时结束 → 提交 → 进入下一门；任意时刻点“停止自动”可暂停。'
+        : '自动进入下一门已开启（不自动提交）：填完后请人工核对并提交；点“停止自动”可暂停。') + subTip;
+    }
   }
 
   // 面板折叠状态：非评教路由自动收成小条，进入评教路由自动展开
@@ -725,6 +741,132 @@
     }
   }
 
+  /* ---------------------- 主观评价固定值：首次手填 → 提交后永久沿用 ---------------------- */
+  let subjectiveMem = ''; // localStorage 不可用时的内存回退
+
+  function subjectiveStoreKey() {
+    return CONFIG.subjective.storageKey || '__urpEvalAssistSubjectiveV1';
+  }
+
+  function subjectiveMinLen() {
+    return Math.max(0, Number(CONFIG.subjective.minLength) || 0);
+  }
+
+  // 读取已固定保存的主观评价；没有则返回空串
+  function loadFixedSubjective() {
+    try {
+      const raw = localStorage.getItem(subjectiveStoreKey());
+      if (raw) {
+        const v = JSON.parse(raw);
+        const text = v && typeof v.text === 'string' ? v.text.trim() : '';
+        if (text) { subjectiveMem = text; return text; }
+      }
+    } catch (e) { /* 存储不可用时退回内存态 */ }
+    return (subjectiveMem || '').trim();
+  }
+
+  function saveFixedSubjective(text) {
+    const t = (text || '').trim();
+    if (!t) return false;
+    subjectiveMem = t;
+    try {
+      localStorage.setItem(subjectiveStoreKey(), JSON.stringify({ text: t, savedAt: Date.now() }));
+    } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  function clearFixedSubjective() {
+    subjectiveMem = '';
+    try { localStorage.removeItem(subjectiveStoreKey()); } catch (e) { /* ignore */ }
+  }
+
+  // 面板「重置主观评价」按钮：清除已固定的主观评价，让下一次（或当前页）重新手填
+  function resetSubjectiveFromPanel() {
+    const fixed = loadFixedSubjective();
+    if (!fixed) {
+      notify('当前还没有固定保存的主观评价：首次进入评教页时自己填写即可。', 'info');
+      return;
+    }
+    if (!window.confirm('确定要清除已固定的主观评价吗？\n\n清除后，下一门课会重新让你手写一次；当前页已填入的内容也会清空并用黄框标出。')) return;
+    clearFixedSubjective();
+    lastSubmitWarnKey = '';
+    const onEvalPage = CONFIG.urlPattern.test(location.href);
+    if (onEvalPage) {
+      for (const f of collectTextFields()) {
+        const v = (f.el.value || '').trim();
+        if (v && v === fixedTextForField(f, fixed)) {
+          setTextValue(f.el, '');
+          f.el.classList.remove('urp-eval-picked');
+          if (CONFIG.highlight) f.el.classList.add('urp-eval-manual');
+        }
+      }
+    }
+    refreshPanelHint();
+    log('已通过面板清除固定的主观评价，等待重新手填');
+    notify('已清除固定的主观评价。' + (onEvalPage
+      ? '请重新填写主观评价（已用黄框标出），填好后会自动继续提交。'
+      : '进入下一门评教页后会重新让你手写一次。'), 'ok');
+    setStatus('已清除主观评价');
+    scheduleAutoSubmit('reset-subjective', 600);
+  }
+
+  // 当前主观题模式：
+  //   fixed 非空 = 已保存固定值，后续一律自动填入该值；
+  //   manual=true 且 fixed 为空 = 尚未保存，首次由使用者自己填写。
+  function subjectiveMode() {
+    const manual = !!CONFIG.subjective.manual;
+    const persist = manual && CONFIG.subjective.persist !== false;
+    const fixed = persist ? loadFixedSubjective() : '';
+    return { fixed, manual: manual && !fixed, persist };
+  }
+
+  // 把固定值裁到字段长度上限内（与真实填写保持一致）
+  function fixedTextForField(field, fixed) {
+    let t = fixed;
+    if (field && field.el && field.el.maxLength > 0 && t.length > field.el.maxLength) t = t.slice(0, field.el.maxLength);
+    return t;
+  }
+
+  // 首次提交前抓取页面已填的主观评价（仅当尚未保存固定值时）
+  function snapshotSubjectiveForPersist() {
+    if (!CONFIG.subjective.manual || CONFIG.subjective.persist === false) return '';
+    if (loadFixedSubjective()) return '';
+    const f = collectTextFields()[0];
+    if (!f) return '';
+    const v = (f.el.value || '').trim();
+    if (!v || v.length < subjectiveMinLen()) return '';
+    return v;
+  }
+
+  // 首次提交成功（确认已离开问卷页）后调用：把该值固定保存，永久生效
+  function persistSubjectiveAfterSubmit(text) {
+    const v = (text || '').trim();
+    if (!v) return;
+    if (loadFixedSubjective()) return;
+    if (saveFixedSubjective(v)) {
+      log('主观评价已固定保存（' + v.length + ' 字），后续课程将自动沿用');
+      notify('已把主观评价固定保存（' + v.length + ' 字），后续课程会自动填入，不再需要手写。', 'ok');
+    }
+  }
+
+  // 已保存固定值时，确保页面主观题就是该固定值（提交前兜底，防止被人改动后提交了别的文案）
+  function ensureFixedSubjectiveOnPage() {
+    const fixed = subjectiveMode().fixed;
+    if (!fixed) return true;
+    let ok = true;
+    let changed = false;
+    for (const f of collectTextFields()) {
+      const want = fixedTextForField(f, fixed);
+      if ((f.el.value || '').trim() !== want) {
+        setTextValue(f.el, want);
+        changed = true;
+      }
+      if ((f.el.value || '').trim() !== want) ok = false;
+    }
+    if (changed && ok) log('已把主观评价恢复为固定保存值');
+    return ok;
+  }
+
   /* =====================================================================
    * 6. 填写 / 校验 / 草稿 / 诊断
    * ===================================================================== */
@@ -739,11 +881,19 @@
       if (!g.inputs.some((x) => x.checked)) problems.push('多选第 ' + (i + 1) + ' 题未勾选：' + (g.text || g.key).slice(0, 40));
     });
     const texts = collectTextFields();
+    const manualText = subjectiveMode().manual; // 仅在“尚未保存固定值、等待首次手填”时为 true
     const min = Math.max(0, Number(CONFIG.subjective.minLength) || 0);
     texts.forEach((f, i) => {
       const v = (f.el.value || '').trim();
-      if (!v) problems.push('文本第 ' + (i + 1) + ' 题为空：' + (f.text || f.key).slice(0, 40));
-      else if (v.length < min) problems.push('文本第 ' + (i + 1) + ' 题字数偏少（' + v.length + '/' + min + '）');
+      if (!v) {
+        problems.push(manualText
+          ? '主观题未填（请自行填写）：' + (f.text || f.key).slice(0, 40)
+          : '文本第 ' + (i + 1) + ' 题为空：' + (f.text || f.key).slice(0, 40));
+      } else if (v.length < min) {
+        problems.push(manualText
+          ? '主观题字数偏少（' + v.length + '/' + min + '）'
+          : '文本第 ' + (i + 1) + ' 题字数偏少（' + v.length + '/' + min + '）');
+      }
     });
     // 下拉框（含隐藏的必填 <select>）：未选中任何有效选项时记为漏填，纳入“提交前检查”，
     // 避免脚本误判“全部已填”而点提交、结果被服务器拦下。
@@ -763,7 +913,7 @@
     filling = true;
     const s = {
       radiosFilled: 0, radiosKept: 0, checksFilled: 0, checksKept: 0,
-      textsFilled: 0, textsKept: 0, selectsFilled: 0, rangesFilled: 0,
+      textsFilled: 0, textsFixed: 0, textsKept: 0, textsManual: 0, selectsFilled: 0, rangesFilled: 0,
       problems: [], notes: [],
     };
     setStatus('填写中…');
@@ -864,13 +1014,39 @@
 
       // 6.4 文本题
       const tfs = collectTextFields();
+      const subMode = subjectiveMode();
       for (let i = 0; i < tfs.length; i++) {
         const f = tfs[i];
         try {
           const cur = (f.el.value || '').trim();
+          // 已保存固定主观评价：直接读取并固定填入（空着或被改过都统一恢复成该固定值），不再要求用户填写
+          if (subMode.fixed) {
+            const want = fixedTextForField(f, subMode.fixed);
+            if (cur === want) {
+              s.textsKept++;
+              if (CONFIG.highlight) f.el.classList.add('urp-eval-picked');
+              continue;
+            }
+            setTextValue(f.el, want);
+            await sleep(20);
+            const nowFixed = (f.el.value || '').trim();
+            if (nowFixed) {
+              s.textsFixed++;
+              if (CONFIG.highlight) f.el.classList.add('urp-eval-picked');
+            } else {
+              s.problems.push('主观题（固定评价）写入后仍为空（可能是富文本/特殊组件）：' + (f.text || f.key).slice(0, 40));
+            }
+            continue;
+          }
           if (cur && CONFIG.respectExisting) {
             s.textsKept++;
             if (CONFIG.highlight) f.el.classList.add('urp-eval-picked');
+            continue;
+          }
+          if (subMode.manual) {
+            // 尚未保存固定值：首次留给使用者自己写，不写入任何内容，只用黄框标出提醒
+            s.textsManual++;
+            if (CONFIG.highlight) f.el.classList.add('urp-eval-manual');
             continue;
           }
           const built = buildTextFor(f);
@@ -918,6 +1094,8 @@
       lines.push({ text: '单选：新填 ' + s.radiosFilled + ' 题，保留已有 ' + s.radiosKept + ' 题', level: 'ok' });
       if (s.checksFilled || s.checksKept) lines.push({ text: '多选：新填 ' + s.checksFilled + ' 组，保留已有 ' + s.checksKept + ' 组', level: 'ok' });
       if (s.textsFilled || s.textsKept) lines.push({ text: '文本：新填 ' + s.textsFilled + ' 题，保留已有 ' + s.textsKept + ' 题', level: 'ok' });
+      if (s.textsFixed) lines.push({ text: '主观题：已自动填入固定评价 ' + s.textsFixed + ' 题（首次提交后保存的值）', level: 'ok' });
+      if (s.textsManual) lines.push({ text: '主观题 ' + s.textsManual + ' 题留给你自己填写（已用黄框标出；首次提交后会固定保存，后续课程自动沿用）', level: 'warn' });
       if (s.selectsFilled) lines.push({ text: '下拉：已选 ' + s.selectsFilled + ' 项', level: 'ok' });
       if (s.rangesFilled) lines.push({ text: '滑块：已设置 ' + s.rangesFilled + ' 个', level: 'ok' });
       s.notes.forEach((n) => lines.push({ text: n, level: 'warn' }));
@@ -1185,6 +1363,8 @@
         notify('诊断完成：单选组 ' + data.radioGroups.length + '，多选组 ' + data.checkboxGroups.length
           + '，文本 ' + data.textFields.length + '。JSON 已下载并输出到控制台。', 'ok');
         setStatus('诊断完成');
+      } else if (act === 'resetSubjective') {
+        resetSubjectiveFromPanel();
       } else if (act === 'stop') {
         toggleAuto();
       }
@@ -1221,7 +1401,14 @@
     const gs = [...collectRadioGroups(), ...collectAriaRadioGroups()];
     if (gs.some((g) => !isAnswered(g))) return true;
     if (collectCheckboxGroups().some((g) => !g.inputs.some((x) => x.checked))) return true;
-    if (collectTextFields().some((f) => !(f.el.value || '').trim())) return true;
+    const subMode = subjectiveMode();
+    const textsPending = collectTextFields().some((f) => {
+      const v = (f.el.value || '').trim();
+      if (subMode.fixed) return v !== fixedTextForField(f, subMode.fixed); // 已固定：必须等于固定值
+      if (subMode.manual) return false; // 尚未固定：等用户首次手填，不算脚本待办
+      return !v;
+    });
+    if (textsPending) return true;
     return false;
   }
 
@@ -1533,6 +1720,16 @@
       pageEnteredAt = Date.now();
     }
 
+    // 已保存固定主观评价时，提交前确保页面上的文本就是该固定值
+    if (!ensureFixedSubjectiveOnPage()) {
+      if (lastSubmitWarnKey !== key) {
+        lastSubmitWarnKey = key;
+        notify('自动提交等待中：主观评价已固定保存，但暂未能写入页面文本框，请人工检查。', 'warn');
+        setStatus('主观评价固定值写入失败');
+      }
+      return;
+    }
+
     const chk = verifyAll();
     if (chk.total === 0) {
       if (lastSubmitWarnKey !== key) {
@@ -1542,6 +1739,16 @@
       return;
     }
     if (chk.problems.length && cfg.requireAllAnswered) {
+      const subMode = subjectiveMode();
+      const onlyManualText = subMode.manual && chk.problems.every((p) => p.indexOf('主观题') === 0);
+      if (onlyManualText) {
+        if (lastSubmitWarnKey !== key) {
+          lastSubmitWarnKey = key;
+          notify('自动提交等待中：请先自行填写主观评价（页面上的文本框，已用黄框标出）；首次提交后会固定记住，后续课程自动沿用；填好后会自动继续提交。', 'warn');
+          setStatus('等你填写主观评价…');
+        }
+        return;
+      }
       if (lastSubmitWarnKey !== key) {
         lastSubmitWarnKey = key;
         notify('自动提交已暂停：有 ' + chk.problems.length + ' 项未填/异常，请人工处理后点“提交前检查/保存草稿”。', 'err');
@@ -1592,11 +1799,13 @@
             setStatus('超时兜底：尝试提交…');
             if (!st.submitted.includes(key)) st.submitted.push(key);
             saveAutoState(st);
+            const subSnapshotForce = snapshotSubjectiveForPersist();
             clickWithDialogs(forceBtn);
             await handleSubmitDialogs();
             await sleep(500);
             const gone = !(CONFIG.urlPattern.test(location.href) && pageKey() === key);
             if (gone) {
+              persistSubjectiveAfterSubmit(subSnapshotForce);
               st.done += 1;
               saveAutoState(st);
               notify('已自动提交完成（第 ' + st.done + '/' + autoMaxCourses() + ' 门）。' + (CONFIG.autoNext.enabled ? '正在前往下一门评教…' : ''), 'ok');
@@ -1626,6 +1835,7 @@
 
         setStatus('正在提交…');
         log('自动点击提交：' + label + '（' + reason + '，第 ' + attempt + ' 次尝试）');
+        const subSnapshot = snapshotSubjectiveForPersist();
         clickWithDialogs(btn2);
 
         await handleSubmitDialogs();
@@ -1638,6 +1848,7 @@
           if (st.submitted.length > 80) st.submitted.splice(0, st.submitted.length - 80);
           st.done += 1;
           saveAutoState(st);
+          persistSubjectiveAfterSubmit(subSnapshot);
           notify('已自动提交完成（第 ' + st.done + '/' + autoMaxCourses() + ' 门）。' + (CONFIG.autoNext.enabled ? '正在前往下一门评教…' : ''), 'ok');
           setStatus('已提交，等待下一门');
           return;
@@ -1784,6 +1995,26 @@
     }
   }
 
+  // 主观题（manual 模式）：尚未保存固定值时，使用者自己填写后让自动提交流程立即继续；
+  // 已保存固定值后不再接受改写（提交前会恢复为固定值）。
+  function watchManualText() {
+    if (!CONFIG.subjective.manual) return;
+    const onTextInput = (e) => {
+      const t = e && e.target;
+      if (!t || !t.tagName || t.tagName.toLowerCase() !== 'textarea') return;
+      if (!CONFIG.urlPattern.test(location.href)) return;
+      if (loadFixedSubjective()) return; // 已有固定值：忽略，固定值优先
+      if ((t.value || '').trim()) {
+        t.classList.remove('urp-eval-manual');
+        if (CONFIG.highlight) t.classList.add('urp-eval-picked');
+      }
+      lastSubmitWarnKey = '';
+      scheduleAutoSubmit('manual-text-input', 800);
+    };
+    document.addEventListener('input', onTextInput, true);
+    document.addEventListener('change', onTextInput, true);
+  }
+
   function boot() {
     if (!document.body) { setTimeout(boot, 200); return; }
     injectStyle();
@@ -1792,7 +2023,19 @@
       syncUrlState(true);
       setInterval(() => syncUrlState(false), 800);
     }
-    log('已加载：' + location.href);
+    watchManualText();
+    try {
+      // 维护/重填用：在控制台执行 __urpEvalAssistResetSubjective() 可清除已固定的主观评价，下次重新手填
+      window.__urpEvalAssistResetSubjective = function () {
+        clearFixedSubjective();
+        notify('已清除固定的主观评价，刷新页面后会重新让你手填一次。', 'ok');
+        return true;
+      };
+    } catch (e) { /* ignore */ }
+    const fixedNow = loadFixedSubjective();
+    log('已加载：' + location.href + '｜主观评价：' + (fixedNow
+      ? '已固定保存（' + fixedNow.length + ' 字），后续自动沿用'
+      : (CONFIG.subjective.manual ? '尚未填写（首次手填，首次提交后固定保存）' : '按模板文本')));
     scheduleAutoFill('init', 300);
     scheduleAutoSubmit('init', Math.max(2600, (Number(CONFIG.autoFillDelay) || 0) + 2200));
     scheduleAutoNext('init', 1500);
